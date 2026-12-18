@@ -37,14 +37,15 @@ func main() {
 	log.Println("Testing connection to Hikvision device...")
 	channelList, err := hikClient.GetTwoWayAudioChannels()
 	if err != nil {
-		log.Fatalf("Failed to connect to Hikvision device: %v", err)
-	}
-	log.Printf("Found %d two-way audio channels", len(channelList.Channels))
+		log.Printf("Warning: Failed to connect to Hikvision device on startup: %v (will continue serving and report via /healthz)", err)
+	} else {
+		log.Printf("Found %d two-way audio channels", len(channelList.Channels))
 
-	for _, c := range channelList.Channels {
-		if c.Enabled == "true" {
-			if err := hikClient.CloseAudioChannel(c.ID); err != nil {
-				log.Fatalf("Cannot re-initiliaze hikvision device")
+		for _, c := range channelList.Channels {
+			if c.Enabled == "true" {
+				if err := hikClient.CloseAudioChannel(c.ID); err != nil {
+					log.Printf("Warning: Cannot re-initialize hikvision audio channel %s: %v", c.ID, err)
+				}
 			}
 		}
 	}

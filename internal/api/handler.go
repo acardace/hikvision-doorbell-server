@@ -10,9 +10,10 @@ import (
 )
 
 type Handler struct {
-	hikClient     *hikvision.Client
-	webrtcHandler *WebRTCHandler
-	abortManager  *AbortManager
+	hikClient      *hikvision.Client
+	sessionManager session.SessionManager
+	webrtcHandler  *WebRTCHandler
+	abortManager   *AbortManager
 }
 
 func NewHandler(hikClient *hikvision.Client) *Handler {
@@ -21,9 +22,10 @@ func NewHandler(hikClient *hikvision.Client) *Handler {
 	abortManager := NewAbortManager(sessionManager)
 
 	return &Handler{
-		hikClient:     hikClient,
-		webrtcHandler: NewWebRTCHandler(hikClient, sessionManager, abortManager),
-		abortManager:  abortManager,
+		hikClient:      hikClient,
+		sessionManager: sessionManager,
+		webrtcHandler:  NewWebRTCHandler(hikClient, sessionManager, abortManager),
+		abortManager:   abortManager,
 	}
 }
 
@@ -84,7 +86,7 @@ func (h *Handler) SetupRoutes() *mux.Router {
 	router.HandleFunc("/api/webrtc/offer", h.webrtcHandler.HandleOffer).Methods("POST", "OPTIONS")
 
 	// Play audio file (with automatic session management)
-	router.HandleFunc("/api/audio/play-file", HandlePlayFile(h.hikClient, h.abortManager)).Methods("POST", "OPTIONS")
+	router.HandleFunc("/api/audio/play-file", HandlePlayFile(h.hikClient, h.sessionManager, h.abortManager)).Methods("POST", "OPTIONS")
 
 	// Abort all operations
 	router.HandleFunc("/api/abort", h.HandleAbort).Methods("POST", "OPTIONS")

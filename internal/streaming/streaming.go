@@ -34,6 +34,6 @@ type AudioReader interface {
 // AudioWriter represents a sink for audio data (doorbell speaker)
 type AudioWriter interface {
 	io.Writer
-	Start()
+	Start(ctx context.Context) error
 	Close() error
 }

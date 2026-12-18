@@ -6,32 +6,30 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"time"
 
+	"github.com/acardace/hikvision-doorbell-server/internal/audio"
 	"github.com/acardace/hikvision-doorbell-server/internal/hikvision"
 	"github.com/acardace/hikvision-doorbell-server/internal/session"
 )
 
 // HandlePlayFile handles uploading and playing an audio file
 // This automatically manages the session lifecycle
-func HandlePlayFile(hikClient *hikvision.Client, abortManager *AbortManager) http.HandlerFunc {
+func HandlePlayFile(hikClient *hikvision.Client, sessionManager session.SessionManager, abortManager *AbortManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Check if there's an active op
-		if abortManager.HasActiveOperation() {
-			log.Println("[PlayFile] Rejected: another session is active")
-			http.Error(w, "Cannot play file while another session is active", http.StatusConflict)
-			return
-		}
-
 		// Create a cancellable context for this operation
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
-		// Register with abort manager
-		op := abortManager.Register(OperationTypePlayFile, cancel)
+		// Atomically check for active operations and register this play-file op
+		op, ok := abortManager.TryRegisterPlayFile(cancel)
+		if !ok {
+			log.Println("[PlayFile] Rejected: another session is active")
+			http.Error(w, "Cannot play file while another session is active", http.StatusConflict)
+			return
+		}
 		defer func() {
 			abortManager.Unregister(op)
-			op.Cleanup.Done() // Signal cleanup completion
+			op.MarkCleanupDone() // Signal cleanup completion
 		}()
 
 		log.Println("[PlayFile] Received request to play audio file")
@@ -42,6 +40,9 @@ func HandlePlayFile(hikClient *hikvision.Client, abortManager *AbortManager) htt
 			log.Printf("[PlayFile] Failed to parse multipart form: %v", err)
 			http.Error(w, "Failed to parse form", http.StatusBadRequest)
 			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
 		}
 
 		file, _, err := r.FormFile("audio")
@@ -59,12 +60,15 @@ func HandlePlayFile(hikClient *hikvision.Client, abortManager *AbortManager) htt
 			http.Error(w, "Failed to read file", http.StatusInternalServerError)
 			return
 		}
+		if len(audioData) == 0 {
+			log.Println("[PlayFile] Rejected: empty audio file")
+			http.Error(w, "Audio file is empty", http.StatusBadRequest)
+			return
+		}
 
 		log.Printf("[PlayFile] Read %d bytes of audio data", len(audioData))
 
-		sessionManager := session.NewHikvisionSessionManager(hikClient)
-
-		session, err := sessionManager.AcquireChannel(ctx)
+		sess, err := sessionManager.AcquireChannel(ctx)
 		if err != nil {
 			log.Printf("[PlayFile] Failed to open audio channel: %v", err)
 			http.Error(w, fmt.Sprintf("Failed to open audio channel: %v", err), http.StatusInternalServerError)
@@ -75,23 +79,27 @@ func HandlePlayFile(hikClient *hikvision.Client, abortManager *AbortManager) htt
 		defer func() {
 			log.Println("[PlayFile] Closing audio channel...")
 			// Use Background context for cleanup to ensure it completes even if operation was cancelled
-			sessionManager.ReleaseChannel(context.Background(), session.ChannelID)
+			sessionManager.ReleaseChannel(context.Background(), sess.ChannelID)
 		}()
 
-		// Create audio writer
+		// Create and connect audio writer synchronously before sending audio
 		hikvisionSession := hikvision.AudioSession{
-			ChannelID: session.ChannelID,
-			SessionID: session.SessionID,
+			ChannelID: sess.ChannelID,
+			SessionID: sess.SessionID,
 		}
 
 		writer := hikClient.NewAudioStreamWriter(&hikvisionSession)
-		writer.Start()
+		if err := writer.Start(ctx); err != nil {
+			log.Printf("[PlayFile] Failed to start audio stream: %v", err)
+			http.Error(w, fmt.Sprintf("Failed to start audio stream: %v", err), http.StatusInternalServerError)
+			return
+		}
 		defer writer.Close()
 
-		// Send audio data in chunks
-		chunkSize := 4096
+		// Send audio data in 20ms G.711 frames (160 bytes)
+		chunkSize := audio.SampleSize
 		totalChunks := (len(audioData) + chunkSize - 1) / chunkSize
-		log.Printf("[PlayFile] Sending %d chunks...", totalChunks)
+		log.Printf("[PlayFile] Sending %d chunks (%d bytes)...", totalChunks, len(audioData))
 
 		for i := 0; i < len(audioData); i += chunkSize {
 			select {
@@ -105,8 +113,7 @@ func HandlePlayFile(hikClient *hikvision.Client, abortManager *AbortManager) htt
 				}
 
 				chunk := audioData[i:end]
-				_, err := writer.Write(chunk)
-				if err != nil {
+				if _, err := writer.Write(chunk); err != nil {
 					log.Printf("[PlayFile] Failed to write chunk: %v", err)
 					http.Error(w, "Failed to send audio", http.StatusInternalServerError)
 					return
@@ -114,21 +121,22 @@ func HandlePlayFile(hikClient *hikvision.Client, abortManager *AbortManager) htt
 			}
 		}
 
-		log.Println("[PlayFile] All audio data sent")
+		log.Println("[PlayFile] All chunks queued, waiting for playback to complete...")
 
-		// Calculate playback duration and wait for audio to finish
-		// G.711 is 8000 bytes/sec
-		audioDuration := time.Duration(len(audioData)) * time.Second / 8000
-		log.Printf("[PlayFile] Waiting %.2f seconds for playback to complete...", audioDuration.Seconds())
-
-		select {
-		case <-ctx.Done():
-			http.Error(w, "Operation interrupted", http.StatusServiceUnavailable)
+		// Wait until every queued chunk has been transmitted and paced through
+		// playback (plus tail grace), surfacing any write/network errors.
+		if err := writer.Finish(ctx); err != nil {
+			if ctx.Err() != nil {
+				log.Printf("[PlayFile] Playback interrupted: %v", err)
+				http.Error(w, "Operation interrupted", http.StatusServiceUnavailable)
+				return
+			}
+			log.Printf("[PlayFile] Playback failed: %v", err)
+			http.Error(w, fmt.Sprintf("Failed to play audio: %v", err), http.StatusInternalServerError)
 			return
-		case <-time.After(audioDuration):
-			log.Println("[PlayFile] Playback complete")
 		}
 
+		log.Println("[PlayFile] Playback complete")
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("Audio played successfully"))
 	}

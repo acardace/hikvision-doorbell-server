@@ -1,6 +1,7 @@
 package hikvision
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +14,8 @@ type AudioStreamReader struct {
 	client      *Client
 	session     *AudioSession
 	url         string
+	ctx         context.Context
+	cancel      context.CancelFunc
 	stopChan    chan struct{}
 	dataChan    chan []byte
 	errChan     chan error
@@ -29,10 +32,14 @@ func (c *Client) NewAudioStreamReader(session *AudioSession) *AudioStreamReader 
 		url += "?sessionId=" + session.SessionID
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	return &AudioStreamReader{
 		client:   c,
 		session:  session,
 		url:      url,
+		ctx:      ctx,
+		cancel:   cancel,
 		stopChan: make(chan struct{}),
 		dataChan: make(chan []byte, 128),
 		errChan:  make(chan error, 1),
@@ -50,11 +57,11 @@ func (a *AudioStreamReader) Start() {
 func (a *AudioStreamReader) streamLoop() {
 	defer a.wg.Done()
 
-	// Make a single GET request that stays open
-	req, err := http.NewRequest("GET", a.url, nil)
+	// Make a single GET request that stays open (bound to a.ctx so Close() unblocks Read immediately)
+	req, err := http.NewRequestWithContext(a.ctx, "GET", a.url, nil)
 	if err != nil {
 		log.Printf("[Hikvision] AudioStreamReader: Failed to create request: %v", err)
-		a.errChan <- err
+		a.sendErr(err)
 		return
 	}
 
@@ -62,10 +69,14 @@ func (a *AudioStreamReader) streamLoop() {
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Content-Length", "0")
 
-	resp, err := a.client.client.Do(req)
+	resp, err := a.client.streamClient.Do(req)
 	if err != nil {
+		if a.ctx.Err() != nil {
+			log.Printf("[Hikvision] AudioStreamReader: Stopped while connecting")
+			return
+		}
 		log.Printf("[Hikvision] AudioStreamReader: Request failed: %v", err)
-		a.errChan <- err
+		a.sendErr(err)
 		return
 	}
 	defer resp.Body.Close()
@@ -73,7 +84,7 @@ func (a *AudioStreamReader) streamLoop() {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		log.Printf("[Hikvision] AudioStreamReader: Error status %d, body: %s", resp.StatusCode, string(body))
-		a.errChan <- fmt.Errorf("failed to get audio data: status %d, body: %s", resp.StatusCode, string(body))
+		a.sendErr(fmt.Errorf("failed to get audio data: status %d, body: %s", resp.StatusCode, string(body)))
 		return
 	}
 
@@ -108,15 +119,24 @@ func (a *AudioStreamReader) streamLoop() {
 			}
 
 			if err != nil {
-				if err == io.EOF {
+				if a.ctx.Err() != nil {
+					log.Printf("[Hikvision] AudioStreamReader: Stopped after %d chunks", chunkCount)
+				} else if err == io.EOF {
 					log.Printf("[Hikvision] AudioStreamReader: Stream ended (EOF) after %d chunks", chunkCount)
 				} else {
 					log.Printf("[Hikvision] AudioStreamReader: Read error after %d chunks: %v", chunkCount, err)
-					a.errChan <- err
+					a.sendErr(err)
 				}
 				return
 			}
 		}
+	}
+}
+
+func (a *AudioStreamReader) sendErr(err error) {
+	select {
+	case a.errChan <- err:
+	default:
 	}
 }
 
@@ -151,6 +171,7 @@ func (a *AudioStreamReader) Read(p []byte) (int, error) {
 // Close stops the audio stream and waits for cleanup to complete
 func (a *AudioStreamReader) Close() error {
 	a.closeOnce.Do(func() {
+		a.cancel()
 		close(a.stopChan)
 		a.wg.Wait() // Wait for streamLoop to complete cleanup
 		log.Printf("[Hikvision] AudioStreamReader: Cleanup complete for channel %s", a.session.ChannelID)

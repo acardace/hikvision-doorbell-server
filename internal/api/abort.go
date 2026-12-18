@@ -19,9 +19,17 @@ const (
 
 // Operation represents a tracked operation
 type Operation struct {
-	Type    OperationType
-	Cancel  context.CancelFunc
-	Cleanup *sync.WaitGroup // WaitGroup to track cleanup completion
+	Type        OperationType
+	Cancel      context.CancelFunc
+	Cleanup     *sync.WaitGroup // WaitGroup to track cleanup completion
+	cleanupOnce sync.Once
+}
+
+// MarkCleanupDone safely signals cleanup completion at most once.
+func (o *Operation) MarkCleanupDone() {
+	o.cleanupOnce.Do(func() {
+		o.Cleanup.Done()
+	})
 }
 
 func (o *Operation) IsPlayFile() bool {
@@ -45,6 +53,54 @@ func NewAbortManager(sessionManager session.SessionManager) *AbortManager {
 		activeOps:      make([]*Operation, 0),
 		sessionManager: sessionManager,
 	}
+}
+
+// TryRegisterPlayFile atomically checks that no other operation is active
+// and registers a new play-file operation, avoiding TOCTOU races.
+func (am *AbortManager) TryRegisterPlayFile(cancel context.CancelFunc) (*Operation, bool) {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+
+	if len(am.activeOps) > 0 {
+		return nil, false
+	}
+
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	op := &Operation{
+		Type:    OperationTypePlayFile,
+		Cancel:  cancel,
+		Cleanup: wg,
+	}
+	am.activeOps = append(am.activeOps, op)
+	log.Printf("[AbortManager] Registered operation (type: %d)", op.Type)
+	return op, true
+}
+
+// TryRegisterWebRTC atomically checks that no other WebRTC operation is active
+// and registers a new WebRTC operation, avoiding TOCTOU races.
+func (am *AbortManager) TryRegisterWebRTC(cancel context.CancelFunc) (*Operation, bool) {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+
+	for _, activeOp := range am.activeOps {
+		if activeOp.IsWebRTC() {
+			return nil, false
+		}
+	}
+
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	op := &Operation{
+		Type:    OperationTypeWebRTC,
+		Cancel:  cancel,
+		Cleanup: wg,
+	}
+	am.activeOps = append(am.activeOps, op)
+	log.Printf("[AbortManager] Registered operation (type: %d)", op.Type)
+	return op, true
 }
 
 // Register registers a new operation with a cancel function

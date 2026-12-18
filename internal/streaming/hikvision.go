@@ -35,9 +35,12 @@ func (s *HikvisionAudioStreamer) Start(ctx context.Context, sess *session.AudioS
 		SessionID: sess.SessionID,
 	}
 
-	// Create and start audio writer (for sending to doorbell)
-	s.audioWriter = s.client.NewAudioStreamWriter(hikSession)
-	s.audioWriter.Start()
+	// Create and start real-time audio writer (for sending to doorbell)
+	s.audioWriter = s.client.NewRealtimeAudioStreamWriter(hikSession, hikvision.DefaultRealtimeMaxQueuedChunks)
+	if err := s.audioWriter.Start(ctx); err != nil {
+		s.audioWriter = nil
+		return err
+	}
 
 	// Create and start audio reader (for receiving from doorbell)
 	s.audioReader = s.client.NewAudioStreamReader(hikSession)

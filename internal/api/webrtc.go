@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/acardace/hikvision-doorbell-server/internal/audio"
 	"github.com/acardace/hikvision-doorbell-server/internal/hikvision"
@@ -14,6 +15,8 @@ import (
 	"github.com/acardace/hikvision-doorbell-server/internal/streaming"
 	"github.com/pion/webrtc/v4"
 )
+
+const iceGatheringTimeout = 15 * time.Second
 
 type WebRTCHandler struct {
 	config         *WebRTCConfig
@@ -45,21 +48,37 @@ func (h *WebRTCHandler) HandleOffer(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// Check if there's already an active WebRTC session
-	if h.abortManager.HasActiveWebRTC() {
+	// Create context for managing goroutines lifecycle
+	// Use Background() instead of r.Context() so streaming continues after HTTP handler returns
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Abort callback cancels ctx and closes the peer connection asynchronously so
+	// blocked track.ReadRTP() calls unblock and cleanup completes without deadlocking.
+	abortCancel := func() {
+		cancel()
+		go h.Close()
+	}
+
+	// Atomically check for active WebRTC session and register FIRST
+	// This ensures AbortPlayFileOperations won't affect this WebRTC session
+	op, ok := h.abortManager.TryRegisterWebRTC(abortCancel)
+	if !ok {
+		cancel()
 		logger.Log.Warn("rejected WebRTC offer: session already active", slog.String("component", "webrtc"))
 		http.Error(w, "WebRTC session already active", http.StatusConflict)
 		return
 	}
 
-	// Create context for managing goroutines lifecycle
-	// Use Background() instead of r.Context() so streaming continues after HTTP handler returns
-	ctx, cancel := context.WithCancel(context.Background())
 	h.cancelFunc = cancel
+	h.activeOp = op
 
-	// Register WebRTC operation with abort manager FIRST
-	// This ensures AbortPlayFileOperations won't affect this WebRTC session
-	h.activeOp = h.abortManager.Register(OperationTypeWebRTC, cancel)
+	// Ensure any error return path cleans up the registered operation and resources
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			h.cleanupLocked()
+		}
+	}()
 
 	// Abort any ongoing play-file operations to free up the channel
 	// WebRTC connections take precedence
@@ -120,54 +139,68 @@ func (h *WebRTCHandler) HandleOffer(w http.ResponseWriter, r *http.Request) {
 			slog.String("kind", track.Kind().String()),
 			slog.String("codec", track.Codec().MimeType))
 
-		// Start session if not already active
+		h.mu.Lock()
+		if ctx.Err() != nil {
+			h.mu.Unlock()
+			return
+		}
+
+		var streamer streaming.AudioStreamer
 		if h.activeSession == nil {
 			logger.Log.Info("acquiring audio session", slog.String("component", "webrtc"))
 
-			// Acquire session using session manager
 			sess, err := h.sessionManager.AcquireChannel(ctx)
 			if err != nil {
+				h.mu.Unlock()
 				logger.Log.Error("failed to acquire audio session",
 					slog.String("component", "webrtc"),
 					slog.String("error", err.Error()))
+				h.cleanup()
 				return
 			}
 			h.activeSession = sess
 
-			// Create a fresh audio streamer for this session
-			h.audioStreamer = streaming.NewHikvisionAudioStreamer(h.hikClient)
-
-			// Start audio streaming
-			if err := h.audioStreamer.Start(ctx, sess); err != nil {
+			streamer = streaming.NewHikvisionAudioStreamer(h.hikClient)
+			if err := streamer.Start(ctx, sess); err != nil {
+				h.mu.Unlock()
 				logger.Log.Error("failed to start audio streaming",
 					slog.String("component", "webrtc"),
 					slog.String("error", err.Error()))
+				h.cleanup()
 				return
 			}
+			h.audioStreamer = streamer
 
 			// Start goroutine to stream device audio to client
-			go func() {
-				if err := h.audioStreamer.StreamDeviceToClient(ctx, audioTrack); err != nil {
+			go func(s streaming.AudioStreamer) {
+				if err := s.StreamDeviceToClient(ctx, audioTrack); err != nil {
 					logger.Log.Error("device-to-client streaming error",
 						slog.String("component", "webrtc"),
 						slog.String("error", err.Error()))
 				}
-			}()
+			}(streamer)
+		} else {
+			streamer = h.audioStreamer
+		}
+		h.mu.Unlock()
+
+		if streamer == nil {
+			return
 		}
 
 		// Start goroutine to stream client audio to device
-		go func() {
+		go func(s streaming.AudioStreamer) {
 			defer func() {
 				logger.Log.Info("track ended, cleaning up session", slog.String("component", "webrtc"))
 				h.cleanup()
 			}()
 
-			if err := h.audioStreamer.StreamClientToDevice(ctx, track); err != nil {
+			if err := s.StreamClientToDevice(ctx, track); err != nil {
 				logger.Log.Error("client-to-device streaming error",
 					slog.String("component", "webrtc"),
 					slog.String("error", err.Error()))
 			}
-		}()
+		}(streamer)
 	})
 
 	// Handle connection state changes
@@ -179,7 +212,8 @@ func (h *WebRTCHandler) HandleOffer(w http.ResponseWriter, r *http.Request) {
 		if state == webrtc.PeerConnectionStateFailed ||
 			state == webrtc.PeerConnectionStateClosed ||
 			state == webrtc.PeerConnectionStateDisconnected {
-			h.cleanup()
+			// Run asynchronously to avoid re-entering h.mu if Close() triggered this callback synchronously
+			go h.cleanup()
 		}
 	})
 
@@ -205,16 +239,8 @@ func (h *WebRTCHandler) HandleOffer(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 
-	// Wait for ICE gathering to complete
-	gatherComplete := make(chan struct{})
-	peerConnection.OnICEGatheringStateChange(func(state webrtc.ICEGatheringState) {
-		logger.Log.Info("ICE gathering state changed",
-			slog.String("component", "webrtc"),
-			slog.String("state", state.String()))
-		if state == webrtc.ICEGatheringStateComplete {
-			close(gatherComplete)
-		}
-	})
+	// Prepare promise for ICE gathering completion before SetLocalDescription
+	gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
 
 	// Create answer
 	answer, err := peerConnection.CreateAnswer(nil)
@@ -236,9 +262,21 @@ func (h *WebRTCHandler) HandleOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait for ICE gathering to complete
+	// Wait for ICE gathering to complete (bounded by request cancellation and timeout)
 	logger.Log.Info("waiting for ICE gathering to complete", slog.String("component", "webrtc"))
-	<-gatherComplete
+	select {
+	case <-gatherComplete:
+	case <-r.Context().Done():
+		logger.Log.Warn("client disconnected during ICE gathering", slog.String("component", "webrtc"))
+		http.Error(w, "Client disconnected", http.StatusRequestTimeout)
+		return
+	case <-time.After(iceGatheringTimeout):
+		logger.Log.Error("timed out waiting for ICE gathering", slog.String("component", "webrtc"))
+		http.Error(w, "ICE gathering timed out", http.StatusGatewayTimeout)
+		return
+	}
+
+	succeeded = true
 
 	// Send answer back to client (now with all ICE candidates)
 	w.Header().Set("Content-Type", "application/json")
@@ -247,17 +285,31 @@ func (h *WebRTCHandler) HandleOffer(w http.ResponseWriter, r *http.Request) {
 	logger.Log.Info("SDP answer sent successfully", slog.String("component", "webrtc"))
 }
 
-// cleanup closes the session and cleans up resources
+// cleanup acquires h.mu and cleans up the active WebRTC session
 func (h *WebRTCHandler) cleanup() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cleanupLocked()
+}
+
+// cleanupLocked closes the session and cleans up resources. Caller must hold h.mu.
+func (h *WebRTCHandler) cleanupLocked() {
 	// Cancel all goroutines first
 	if h.cancelFunc != nil {
 		h.cancelFunc()
 		h.cancelFunc = nil
 	}
 
+	// Close peer connection before stopping streamer so track.ReadRTP() unblocks
+	if h.peerConnection != nil {
+		h.peerConnection.Close()
+		h.peerConnection = nil
+	}
+
 	// Stop audio streaming
 	if h.audioStreamer != nil {
 		h.audioStreamer.Stop()
+		h.audioStreamer = nil
 	}
 
 	// Release audio session
@@ -272,17 +324,12 @@ func (h *WebRTCHandler) cleanup() {
 		h.activeSession = nil
 	}
 
-	// Close peer connection
-	if h.peerConnection != nil {
-		h.peerConnection.Close()
-		h.peerConnection = nil
-	}
-
 	// Unregister from abort manager (last step after all cleanup)
 	if h.activeOp != nil {
-		h.activeOp.Cleanup.Done() // Signal cleanup completion
-		h.abortManager.Unregister(h.activeOp)
+		op := h.activeOp
 		h.activeOp = nil
+		h.abortManager.Unregister(op)
+		op.MarkCleanupDone() // Signal cleanup completion
 	}
 }
 
@@ -290,5 +337,5 @@ func (h *WebRTCHandler) cleanup() {
 func (h *WebRTCHandler) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.cleanup()
+	h.cleanupLocked()
 }

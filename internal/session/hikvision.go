@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/acardace/hikvision-doorbell-server/internal/hikvision"
 	"github.com/acardace/hikvision-doorbell-server/internal/logger"
@@ -23,7 +24,7 @@ func NewHikvisionSessionManager(client *hikvision.Client) *HikvisionSessionManag
 // AcquireChannel finds and opens an available audio channel
 func (m *HikvisionSessionManager) AcquireChannel(ctx context.Context) (*AudioSession, error) {
 	// Get available channels from device
-	channels, err := m.client.GetTwoWayAudioChannels()
+	channels, err := m.client.GetTwoWayAudioChannelsContext(ctx, true)
 	if err != nil {
 		logger.Log.Error("failed to get audio channels",
 			slog.String("component", "session_manager"),
@@ -54,7 +55,7 @@ func (m *HikvisionSessionManager) AcquireChannel(ctx context.Context) (*AudioSes
 	}
 
 	// Open the channel
-	hikSession, err := m.client.OpenAudioChannel(channelID)
+	hikSession, err := m.client.OpenAudioChannelContext(ctx, channelID)
 	if err != nil {
 		logger.Log.Error("failed to open audio channel",
 			slog.String("component", "session_manager"),
@@ -76,7 +77,16 @@ func (m *HikvisionSessionManager) AcquireChannel(ctx context.Context) (*AudioSes
 
 // ReleaseChannel closes an audio channel by its ID
 func (m *HikvisionSessionManager) ReleaseChannel(ctx context.Context, channelID string) error {
-	err := m.client.CloseAudioChannel(channelID)
+	err := m.client.CloseAudioChannelContext(ctx, channelID)
+	if err != nil {
+		// Retry once after a short delay to avoid leaving channels stuck open
+		// on transient Hikvision ISAPI hiccups.
+		select {
+		case <-time.After(200 * time.Millisecond):
+			err = m.client.CloseAudioChannelContext(ctx, channelID)
+		case <-ctx.Done():
+		}
+	}
 	if err != nil {
 		logger.Log.Error("failed to close audio channel",
 			slog.String("component", "session_manager"),
@@ -94,7 +104,7 @@ func (m *HikvisionSessionManager) ReleaseChannel(ctx context.Context, channelID 
 
 // ListChannels returns all available channels and their status
 func (m *HikvisionSessionManager) ListChannels(ctx context.Context) ([]ChannelInfo, error) {
-	channels, err := m.client.GetTwoWayAudioChannels()
+	channels, err := m.client.GetTwoWayAudioChannelsContext(ctx, true)
 	if err != nil {
 		logger.Log.Error("failed to get audio channels",
 			slog.String("component", "session_manager"),

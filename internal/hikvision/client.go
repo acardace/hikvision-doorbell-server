@@ -1,21 +1,31 @@
 package hikvision
 
 import (
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/icholy/digest"
 )
 
+const (
+	defaultControlTimeout        = 10 * time.Second
+	defaultDialTimeout           = 5 * time.Second
+	defaultResponseHeaderTimeout = 10 * time.Second
+)
+
 // Client handles communication with Hikvision ISAPI
 type Client struct {
-	host     string
-	username string
-	password string
-	client   *http.Client
+	host         string
+	username     string
+	password     string
+	client       *http.Client // Control plane requests (bounded timeout)
+	streamClient *http.Client // Long-lived streaming requests (no total timeout)
 }
 
 // TwoWayAudioChannelList represents the list of available two-way audio channels
@@ -56,15 +66,20 @@ type TwoWayAudioSession struct {
 
 // NewClient creates a new Hikvision ISAPI client
 func NewClient(host, username, password string) *Client {
-	// Create a digest transport that will handle auth challenges
-	transport := &digest.Transport{
-		Username: username,
-		Password: password,
-	}
-
-	// Wrap in a custom RoundTripper that logs auth challenges
-	retryTransport := &retryRoundTripper{
-		transport: transport,
+	newTransport := func() http.RoundTripper {
+		base := &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: defaultDialTimeout,
+			}).DialContext,
+			ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		}
+		return &retryRoundTripper{
+			transport: &digest.Transport{
+				Username:  username,
+				Password:  password,
+				Transport: base,
+			},
+		}
 	}
 
 	return &Client{
@@ -72,7 +87,11 @@ func NewClient(host, username, password string) *Client {
 		username: username,
 		password: password,
 		client: &http.Client{
-			Transport: retryTransport,
+			Transport: newTransport(),
+			Timeout:   defaultControlTimeout,
+		},
+		streamClient: &http.Client{
+			Transport: newTransport(),
 		},
 	}
 }
@@ -108,17 +127,23 @@ func (l *retryRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 
 // GetTwoWayAudioChannels retrieves available two-way audio channels
 func (c *Client) GetTwoWayAudioChannels() (*TwoWayAudioChannelList, error) {
-	return c.getTwoWayAudioChannels(true)
+	return c.GetTwoWayAudioChannelsContext(context.Background(), true)
 }
 
 // GetTwoWayAudioChannelsQuiet retrieves available two-way audio channels without logging (for health checks)
 func (c *Client) GetTwoWayAudioChannelsQuiet() (*TwoWayAudioChannelList, error) {
-	return c.getTwoWayAudioChannels(false)
+	return c.GetTwoWayAudioChannelsContext(context.Background(), false)
 }
 
-func (c *Client) getTwoWayAudioChannels(verbose bool) (*TwoWayAudioChannelList, error) {
+// GetTwoWayAudioChannelsContext retrieves available two-way audio channels using the given context
+func (c *Client) GetTwoWayAudioChannelsContext(ctx context.Context, verbose bool) (*TwoWayAudioChannelList, error) {
 	url := fmt.Sprintf("http://%s/ISAPI/System/TwoWayAudio/channels", c.host)
-	resp, err := c.client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.client.Do(req)
 	if err != nil {
 		if verbose {
 			log.Printf("[Hikvision] GetTwoWayAudioChannels: Request failed: %v", err)
@@ -161,9 +186,14 @@ func (c *Client) getTwoWayAudioChannels(verbose bool) (*TwoWayAudioChannelList, 
 
 // OpenAudioChannel opens a two-way audio channel and returns the session
 func (c *Client) OpenAudioChannel(channelID string) (*AudioSession, error) {
+	return c.OpenAudioChannelContext(context.Background(), channelID)
+}
+
+// OpenAudioChannelContext opens a two-way audio channel using the given context
+func (c *Client) OpenAudioChannelContext(ctx context.Context, channelID string) (*AudioSession, error) {
 	url := fmt.Sprintf("http://%s/ISAPI/System/TwoWayAudio/channels/%s/open", c.host, channelID)
 
-	req, err := http.NewRequest("PUT", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "PUT", url, nil)
 	if err != nil {
 		log.Printf("[Hikvision] OpenAudioChannel: Failed to create request: %v", err)
 		return nil, err
@@ -204,9 +234,14 @@ func (c *Client) OpenAudioChannel(channelID string) (*AudioSession, error) {
 
 // CloseAudioChannel closes an active two-way audio session
 func (c *Client) CloseAudioChannel(channelID string) error {
+	return c.CloseAudioChannelContext(context.Background(), channelID)
+}
+
+// CloseAudioChannelContext closes an active two-way audio session using the given context
+func (c *Client) CloseAudioChannelContext(ctx context.Context, channelID string) error {
 	url := fmt.Sprintf("http://%s/ISAPI/System/TwoWayAudio/channels/%s/close", c.host, channelID)
 
-	req, err := http.NewRequest("PUT", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "PUT", url, nil)
 	if err != nil {
 		log.Printf("[Hikvision] CloseAudioChannel: Failed to create request: %v", err)
 		return err
